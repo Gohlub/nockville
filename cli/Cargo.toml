@@ -1,0 +1,14 @@
+[package]
+name = "nockville-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Local Nockchain fakenet + gRPC-Web for Iris"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "cargo", "env"] }
+ctrlc = "3"
+include_dir = "0.7"
+
+[[bin]]
+name = "nockville"
+path = "src/main.rs"
