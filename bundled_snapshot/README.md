@@ -8,7 +8,7 @@ Expected layout:
 
 ```
 bundled_snapshot/
-  checkpoints/*.chkjam
+  state.jam             # Nockchain 0.1.17 portable export at height 36
   wallets/              # treasury + funded wallets (treasury.address, seedphrases.tsv, …)
   manifest.toml         # optional; written by setup_prefunded_fakenet
 ```
@@ -18,8 +18,10 @@ bundled_snapshot/
 After **`./scripts/setup_prefunded_fakenet.sh`** completes:
 
 ```bash
-cp -R .nockville/snapshot/checkpoints .nockville/snapshot/wallets .nockville/snapshot/manifest.toml bundled_snapshot/
+cp -R .nockville/snapshot/state.jam .nockville/snapshot/wallets .nockville/snapshot/manifest.toml bundled_snapshot/
 ```
+
+The launcher imports the portable node and wallet states into the runtime directory. The bundled chain was migrated by replaying the original 36 blocks on a fresh 0.1.17 fakenet. All ten funded wallet addresses retain 500 NOCK each.
 
 You can ship **`bundled_snapshot/`** via release artifacts instead of committing large checkpoints.
 

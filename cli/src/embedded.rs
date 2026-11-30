@@ -14,5 +14,6 @@ pub fn extract_bundled_snapshot(dest: &Path) -> io::Result<()> {
     if dest.exists() {
         fs::remove_dir_all(dest)?;
     }
+    fs::create_dir_all(dest)?;
     BUNDLED_SNAPSHOT.extract(dest)
 }

@@ -1,6 +1,5 @@
 //! Start a prefunded fakenet node + miner from bundled or bootstrapped snapshot; Envoy bridges gRPC-Web for browsers.
 
-use std::env;
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
@@ -17,7 +16,8 @@ pub struct ListenConfig {
     pub grpc_public: String,
     pub grpc_private_port: u16,
     pub bind: String,
-    pub miner_peer: String,
+    pub miner_bin: PathBuf,
+    pub wallet_bin: PathBuf,
     pub nockchain_bin: PathBuf,
 }
 
@@ -28,7 +28,8 @@ struct RunConfig {
     grpc_private_port: u16,
     bind: String,
     nockchain_bin: PathBuf,
-    miner_peer: String,
+    miner_bin: PathBuf,
+    wallet_bin: PathBuf,
 }
 
 fn run_config_from_listen(nv_root: &Path, listen: ListenConfig) -> RunConfig {
@@ -38,7 +39,8 @@ fn run_config_from_listen(nv_root: &Path, listen: ListenConfig) -> RunConfig {
         grpc_private_port: listen.grpc_private_port,
         bind: listen.bind,
         nockchain_bin: listen.nockchain_bin,
-        miner_peer: listen.miner_peer,
+        miner_bin: listen.miner_bin,
+        wallet_bin: listen.wallet_bin,
     }
 }
 
@@ -123,10 +125,13 @@ fn resolve_wallet_mode(
     nv_root: &Path,
 ) -> Result<WalletMode, ServeFailed> {
     let sw = boot_base.join("wallets");
+    let live = data_root.join("wallets");
     if sw.join("treasury.address").is_file() && sw.join("treasury").is_dir() {
+        if live.is_dir() && fs::canonicalize(&sw)? == fs::canonicalize(&live)? {
+            return Ok(WalletMode::UseExisting);
+        }
         return Ok(WalletMode::CopyFrom(sw));
     }
-    let live = data_root.join("wallets");
     if live.join("treasury.address").is_file() && live.join("treasury").is_dir() {
         eprintln!(
             "[nockville] Using {} ({} not present).",
@@ -142,33 +147,56 @@ fn resolve_wallet_mode(
     )))
 }
 
-fn install_checkpoints(node_dir: &Path, checkpoint_src: &Path) -> Result<(), ServeFailed> {
-    fs::create_dir_all(node_dir.join(".data.nockchain"))?;
-    let dest = node_dir.join(".data.nockchain/checkpoints");
-
-    let same = match (fs::canonicalize(checkpoint_src), fs::canonicalize(&dest)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-
-    if same {
-        let uniq = format!(
-            "nockville-ckpt-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let stash = env::temp_dir().join(uniq);
-        copy_dir_all(checkpoint_src, &stash)?;
-        rm_rf(&dest)?;
-        fs::create_dir_all(&dest)?;
-        copy_dir_all(&stash, &dest)?;
-        rm_rf(&stash)?;
-    } else {
-        rm_rf(&dest)?;
-        fs::create_dir_all(&dest)?;
-        copy_dir_all(checkpoint_src, &dest)?;
+/// Materialize the wallet homes so ordinary native wallet commands work on first use.
+fn restore_wallets(root: &Path, binary: &Path) -> Result<(), ServeFailed> {
+    for entry in fs::read_dir(root)? {
+        let home = entry?.path();
+        if !home.is_dir() {
+            continue;
+        }
+        let data = home.join("wallet/wallet");
+        if data.join("pma").is_dir() || data.join("event-log.sqlite3").is_file() {
+            continue;
+        }
+        let state = home.join("state.jam");
+        if !state.is_file() {
+            if !data.join("checkpoints").is_dir() {
+                continue;
+            }
+            crate::snapshot::export_legacy(&data.join("checkpoints"), &state)?;
+        }
+        // PMA records absolute recovery paths. Import at the final location,
+        // retaining the legacy wallet until the new wallet opens successfully.
+        let backup = home.join("wallet/legacy-backup");
+        let has_legacy = data.is_dir();
+        if has_legacy {
+            fs::rename(&data, &backup)?;
+        }
+        let result = Command::new(binary)
+            .env("NOCKAPP_HOME", fs::canonicalize(&home)?)
+            .args(["--fakenet", "--new", "--state-jam"])
+            .arg(&state)
+            .arg("list-master-addresses")
+            .stdout(Stdio::null())
+            .status();
+        if !result.as_ref().is_ok_and(|status| status.success()) {
+            rm_rf(&data)?;
+            if has_legacy {
+                fs::rename(backup, data)?;
+            }
+            return Err(ServeFailed::Msg(format!(
+                "restore {} using {}: {}",
+                home.display(),
+                binary.display(),
+                match result {
+                    Ok(status) => status.to_string(),
+                    Err(e) => e.to_string(),
+                }
+            )));
+        }
+        if has_legacy {
+            rm_rf(&backup)?;
+        }
     }
     Ok(())
 }
@@ -177,7 +205,6 @@ fn start(nv_root: &Path, cfg: RunConfig) -> Result<Started, ServeFailed> {
     let data_root = cfg.data_root.clone();
     let boot_base = effective_snapshot_root(nv_root)?;
 
-    let checkpoint_src = resolve_checkpoint_src(&boot_base, &data_root, nv_root)?;
     let wallet_mode = resolve_wallet_mode(&boot_base, &data_root, nv_root)?;
 
     let runtime = data_root.join("runtime");
@@ -189,7 +216,16 @@ fn start(nv_root: &Path, cfg: RunConfig) -> Result<Started, ServeFailed> {
     fs::create_dir_all(&miner_dir)?;
     fs::create_dir_all(&log_dir)?;
 
-    install_checkpoints(&node_dir, &checkpoint_src)?;
+    fs::create_dir_all(&node_dir)?;
+    let mut state = boot_base.join("state.jam");
+    if !state.is_file() {
+        let src = resolve_checkpoint_src(&boot_base, &data_root, nv_root)?;
+        eprintln!(
+            "[nockville] Legacy node checkpoint. Upstream can reset fakenet mining settings on import. See the legacy snapshot migration in scripts/README.md."
+        );
+        state = node_dir.join("bootstrap.jam");
+        crate::snapshot::export_legacy(&src, &state)?;
+    }
 
     match wallet_mode {
         WalletMode::CopyFrom(sw) => {
@@ -198,6 +234,8 @@ fn start(nv_root: &Path, cfg: RunConfig) -> Result<Started, ServeFailed> {
         }
         WalletMode::UseExisting => {}
     }
+
+    restore_wallets(&state_wallets, &cfg.wallet_bin)?;
 
     let treasury_addr_file = state_wallets.join("treasury.address");
     if !treasury_addr_file.is_file() {
@@ -209,16 +247,7 @@ fn start(nv_root: &Path, cfg: RunConfig) -> Result<Started, ServeFailed> {
 
     let treasury_address = trim_addr(&fs::read_to_string(&treasury_addr_file)?);
 
-    if checkpoint_src == boot_base.join("checkpoints") {
-        println!("Starting prefunded fakenet from snapshot: {}", boot_base.display());
-    } else if checkpoint_src == data_root.join("runtime/node/.data.nockchain/checkpoints") {
-        println!(
-            "Starting fakenet from runtime checkpoints ({})",
-            checkpoint_src.display()
-        );
-    } else {
-        println!("Starting fakenet from {}", checkpoint_src.display());
-    }
+    println!("Starting prefunded fakenet from {}", state.display());
 
     let node_log = File::create(log_dir.join("node.log"))?;
     let node_log_err = node_log.try_clone()?;
@@ -226,8 +255,10 @@ fn start(nv_root: &Path, cfg: RunConfig) -> Result<Started, ServeFailed> {
     node_cmd
         .current_dir(&node_dir)
         .arg("--fakenet")
-        .arg("--save-interval")
-        .arg("5000")
+        .args(["--ephemeral", "--new", "--state-jam"])
+        .arg(fs::canonicalize(&state)?)
+        .arg("--allow-unauthenticated-private-grpc")
+        .arg("--no-default-peers")
         .arg("--bind-public-grpc-addr")
         .arg(&cfg.grpc_public)
         .arg("--bind-private-grpc-port")
@@ -238,35 +269,30 @@ fn start(nv_root: &Path, cfg: RunConfig) -> Result<Started, ServeFailed> {
         .stdout(node_log)
         .stderr(node_log_err);
 
-    let node = node_cmd.spawn().map_err(|e| {
+    let miner_log = File::create(log_dir.join("miner.log"))?;
+    let miner_log_err = miner_log.try_clone()?;
+    let mut node = node_cmd.spawn().map_err(|e| {
         ServeFailed::Msg(format!(
             "spawn node (ensure `{}` is built and on PATH): {e}",
             cfg.nockchain_bin.display(),
         ))
     })?;
 
-    let miner_log = File::create(log_dir.join("miner.log"))?;
-    let miner_log_err = miner_log.try_clone()?;
-    let miner = Command::new(&cfg.nockchain_bin)
+    let miner = Command::new(&cfg.miner_bin)
         .current_dir(&miner_dir)
-        .arg("--new")
-        .arg("--no-save")
-        .arg("--mine")
-        .arg("--fakenet")
+        .arg("--node-addr")
+        .arg(format!("http://127.0.0.1:{}", cfg.grpc_private_port))
         .arg("--mining-pkh")
         .arg(&treasury_address)
-        .arg("--peer")
-        .arg(&cfg.miner_peer)
-        .arg("--no-default-peers")
+        .args(["--num-threads", "1", "--reconnect-max-attempts", "60"])
         .stdin(Stdio::null())
         .stdout(miner_log)
         .stderr(miner_log_err)
         .spawn()
         .map_err(|e| {
-            ServeFailed::Msg(format!(
-                "spawn miner: {e} (same binary `{}`)",
-                cfg.nockchain_bin.display(),
-            ))
+            let _ = node.kill();
+            let _ = node.wait();
+            ServeFailed::Msg(format!("spawn miner {}: {e}", cfg.miner_bin.display()))
         })?;
 
     let node_holder: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(Some(node)));
@@ -283,10 +309,7 @@ fn start(nv_root: &Path, cfg: RunConfig) -> Result<Started, ServeFailed> {
     })
 }
 
-fn install_shutdown_handler(
-    started: &Started,
-    envoy: Option<Arc<Mutex<Option<Child>>>>,
-) {
+fn install_shutdown_handler(started: &Started, envoy: Option<Arc<Mutex<Option<Child>>>>) {
     let nh = Arc::clone(&started.node_holder);
     let mh = Arc::clone(&started.miner_holder);
     let eh = envoy.clone();
@@ -310,14 +333,13 @@ fn print_run_banner(s: &Started, grpc_web_url: Option<&str>) {
         Some(url) => {
             println!("Browser wallet URL (gRPC-Web): {url}");
             println!("  Point Iris at this URL (use http:// for localhost).");
-            println!(
-                "Native public gRPC (node): {}",
-                s.grpc_public
-            );
+            println!("Native public gRPC (node): {}", s.grpc_public);
         }
         None => {
             println!("Public gRPC: {}", s.grpc_public);
-            println!("  (--no-grpc-web: no Envoy; browser wallets expect gRPC-Web on a separate proxy.)");
+            println!(
+                "  (--no-grpc-web: no Envoy; browser wallets expect gRPC-Web on a separate proxy.)"
+            );
         }
     }
     println!(
@@ -340,22 +362,35 @@ fn wait_node(
     started: Started,
     envoy: Option<Arc<Mutex<Option<Child>>>>,
 ) -> Result<(), ServeFailed> {
-    let status = {
-        let mut lock = unwrap_poison(started.node_holder.lock());
-        let mut node_child = lock.take().expect("node child present");
-        node_child.wait()?
+    let (name, status) = loop {
+        if let Some(status) = unwrap_poison(started.node_holder.lock())
+            .as_mut()
+            .expect("node child present")
+            .try_wait()?
+        {
+            break ("node", status);
+        }
+        if let Some(status) = unwrap_poison(started.miner_holder.lock())
+            .as_mut()
+            .expect("miner child present")
+            .try_wait()?
+        {
+            break ("miner", status);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     };
 
     if let Some(ref h) = envoy {
         kill_optional_child(h);
     }
     kill_optional_child(&started.miner_holder);
+    kill_optional_child(&started.node_holder);
 
-    if status.success() {
+    if name == "node" && status.success() {
         Ok(())
     } else {
         Err(ServeFailed::Msg(format!(
-            "node exited with status {}",
+            "{name} exited with status {}",
             status
         )))
     }

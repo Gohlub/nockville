@@ -5,6 +5,8 @@ edition = "2021"
 description = "Local Nockchain fakenet + gRPC-Web for Iris"
 
 [dependencies]
+bincode = { version = "2.0.1", default-features = false, features = ["std"] }
+blake3 = "1"
 clap = { version = "4", features = ["derive", "cargo", "env"] }
 ctrlc = "3"
 include_dir = "0.7"

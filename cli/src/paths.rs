@@ -64,7 +64,7 @@ pub fn effective_snapshot_root(nv_root: &Path) -> io::Result<PathBuf> {
         let ck_ok = is_nonempty_dir(&cand.join("checkpoints")).unwrap_or(false);
         let w = cand.join("wallets");
         let w_ok = w.join("treasury.address").is_file() && w.join("treasury").is_dir();
-        if ck_ok || w_ok {
+        if cand.join("state.jam").is_file() || ck_ok || w_ok {
             return Ok(cand);
         }
     }

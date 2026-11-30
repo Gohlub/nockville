@@ -1,5 +1,5 @@
-version = 1
-height_at_snapshot = 20
+version = 2
+height_at_snapshot = 36
 mining_target_height = 10
 fund_nock_per_wallet = 500
 fund_wallet_count = 10
@@ -12,4 +12,8 @@ detail = "Fakenet coinbase paid to treasury (mining PKH) while advancing the cha
 
 [[ledger]]
 phase = "fan-out"
-detail = "Treasury broadcasts one multi-output tx funding wallet-1..wallet-10 with 500 NOCK (32768000 nicks) each after send-tx, then mined through 3 confirmations (snapshot finalized at height 20)."
+detail = "Treasury funded wallet-1..wallet-10 with 500 NOCK (32768000 nicks) each in one transaction."
+
+[[ledger]]
+phase = "migration"
+detail = "Nockchain 0.1.17 revalidated the original fakenet through height 36 and exported the node state at that tip."

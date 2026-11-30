@@ -1,113 +1,62 @@
 #!/usr/bin/env bash
-# Install nockchain from GitHub releases (optional: nockchain-wallet with --wallet).
-# Usage:
-#   ./scripts/install_nockchain_release.sh              # node + miner only (nockville)
-#   ./scripts/install_nockchain_release.sh --wallet       # + nockchain-wallet (bootstrap)
-#   ./scripts/install_nockchain_release.sh --help
-#   NOCKCHAIN_INSTALL_PREFIX=~/.local/bin ./scripts/install_nockchain_release.sh --wallet
+# Build the Nockville runtime from one upstream revision.
 set -euo pipefail
 
-REPO_OWNER_REPO="${NOCKCHAIN_GITHUB_REPO:-nockchain/nockchain}"
-BASE_URL="https://github.com/${REPO_OWNER_REPO}/releases"
-TAG="${NOCKCHAIN_RELEASE_TAG:-latest}"
-PREFIX="${NOCKCHAIN_INSTALL_PREFIX:-"${HOME:?}/.nockville/bin"}"
+REVISION=ed1edfcc988d1a6846e4dfdb10eff0fd05295ff4
+REPO=${NOCKCHAIN_GITHUB_REPO:-nockchain/nockchain}
+PREFIX=${NOCKCHAIN_INSTALL_PREFIX:-"${HOME:?}/.nockville/bin"}
 
-WITH_WALLET=0
-while [[ $# -gt 0 ]]; do
+binaries=(nockchain zk-pow-mine nockchain-wallet)
+while (( $# )); do
   case "$1" in
     --wallet)
-      WITH_WALLET=1
-      shift
+      # Compatibility with the original installer.
       ;;
-    -h | --help)
-      cat <<'EOF'
-Usage: install_nockchain_release.sh [OPTIONS]
+    -h|--help)
+      cat <<HELP
+Usage: install_nockchain_release.sh [--wallet]
 
-  (default)   Install nockchain only (enough for the nockville CLI).
-  --wallet    Also install nockchain-wallet (for scripts/setup_prefunded_fakenet.sh).
+Build nockchain, zk-pow-mine and nockchain-wallet from the same commit.
+Requires Git, rustup, Make, Clang/LLVM, CMake and protoc.
 
-Env:
-  NOCKCHAIN_RELEASE_TAG       "latest" or a release tag (e.g. build-…)
-  NOCKCHAIN_INSTALL_PREFIX    default: ~/.nockville/bin
-  NOCKCHAIN_GITHUB_REPO       default: nockchain/nockchain
-EOF
-      exit 0
-      ;;
-    *)
-      echo "Unknown option: $1 (try --help)" >&2
-      exit 1
-      ;;
+NOCKCHAIN_REVISION        upstream Git commit (default: $REVISION)
+NOCKCHAIN_INSTALL_PREFIX  installation directory (default: ~/.nockville/bin)
+NOCKCHAIN_GITHUB_REPO     upstream repository (default: nockchain/nockchain)
+HELP
+      exit 0 ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
+  shift
 done
 
-detect_triple() {
-  local os arch
-  os="$(uname -s)"
-  arch="$(uname -m)"
-  case "${os}_${arch}" in
-    Darwin_arm64) echo aarch64-apple-darwin ;;
-    Darwin_x86_64) echo x86_64-apple-darwin ;;
-    Linux_x86_64) echo x86_64-unknown-linux-gnu ;;
-    Linux_aarch64) echo aarch64-unknown-linux-gnu ;;
-    *)
-      echo "Unsupported platform: ${os} ${arch}" >&2
-      echo "See ${BASE_URL} for available nockchain-*.tar.gz assets." >&2
-      exit 1
-      ;;
-  esac
-}
-
-TRIPLE="$(detect_triple)"
+# Accept the previous release-tag override as a Git ref.
+ref=${NOCKCHAIN_REVISION:-${NOCKCHAIN_RELEASE_TAG:-$REVISION}}
+[[ "$ref" != latest ]] || ref=HEAD
+build_dir=$(mktemp -d)
+trap 'rm -rf "$build_dir"' EXIT
 mkdir -p "$PREFIX"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+PREFIX=$(cd "$PREFIX" && pwd)
+cd "$build_dir"
+git init -q
+git fetch --depth=1 -- "https://github.com/$REPO.git" "$ref"
+git checkout -q --detach FETCH_HEAD
+echo "Building $REPO at $(git rev-parse HEAD)"
+export CARGO_TARGET_DIR="$build_dir/target"
+cargo build --release --locked -p honk --bin honk
 
-fetch_unpack() {
-  local name="$1"
-  local dest="$2"
-  local url
-  if [[ "$TAG" == "latest" ]]; then
-    url="${BASE_URL}/latest/download/${name}-${TRIPLE}.tar.gz"
-  else
-    url="${BASE_URL}/download/${TAG}/${name}-${TRIPLE}.tar.gz"
-  fi
-  mkdir -p "$dest"
-  local out="${TMP}/${name}.tar.gz"
-  echo "[nockville] downloading ${url}" >&2
-  curl -fsSL -o "$out" "$url"
-  tar -xzf "$out" -C "$dest"
+# Use upstream's native compiler and share compiled imports across the kernels.
+build_kernel() {
+  local asset="$1" entry="$2"
+  target/release/honk --new --cache-dir "$build_dir/kernel-cache" \
+    --output "assets/$asset" --prelude hoon/common/hoon.hoon "hoon/apps/$entry" hoon
 }
+build_kernel miner.jam dumbnet/miner.hoon
+build_kernel wal.jam wallet/wallet.hoon
+build_kernel dumb.jam dumbnet/outer.hoon
 
-install_binary_from_tree() {
-  local want="$1"
-  local fromdir="$2"
-  local path
-  path="$(find "$fromdir" -type f -name "$want" ! -path '*/.*' 2>/dev/null | head -1)"
-  if [[ -z "$path" || ! -f "$path" ]]; then
-    echo "[nockville] could not find ${want} under extracted tree (see $fromdir)" >&2
-    find "$fromdir" -type f 2>/dev/null | head -30 >&2
-    exit 1
-  fi
-  install -m 0755 "$path" "${PREFIX}/${want}"
-  echo "[nockville] installed ${PREFIX}/${want}" >&2
-}
-
-NC_EXTRACT="$TMP/nockchain"
-W_EXTRACT="$TMP/nockchain-wallet"
-
-fetch_unpack "nockchain" "$NC_EXTRACT"
-install_binary_from_tree "nockchain" "$NC_EXTRACT"
-
-if (( WITH_WALLET )); then
-  fetch_unpack "nockchain-wallet" "$W_EXTRACT"
-  install_binary_from_tree "nockchain-wallet" "$W_EXTRACT"
-fi
-
-echo "[nockville] done — prefix: $PREFIX"
-echo "  export PATH=\"${PREFIX}:\$PATH\""
-echo "  export NOCKCHAIN_BIN=\"${PREFIX}/nockchain\""
-if (( WITH_WALLET )); then
-  echo "  export NOCKCHAIN_WALLET_BIN=\"${PREFIX}/nockchain-wallet\""
-fi
-echo ""
-echo "  ${PREFIX}/nockchain --version"
+cargo build --release --locked --bin nockchain --bin zk-pow-mine --bin nockchain-wallet
+for binary in "${binaries[@]}"; do
+  install -m 0755 "target/release/$binary" "$PREFIX/$binary"
+done
+echo "Installed ${binaries[*]} in $PREFIX"
+echo "  export PATH=\"$PREFIX:\$PATH\""

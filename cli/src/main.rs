@@ -4,6 +4,7 @@ mod embedded;
 mod grpc_web;
 mod paths;
 mod serve;
+mod snapshot;
 
 use clap::Parser;
 use paths::nockville_root_from_exe;
@@ -30,9 +31,17 @@ struct Cli {
     #[arg(long, env = "ENVOY_BIN", default_value = "envoy")]
     envoy_bin: PathBuf,
 
-    /// `nockchain` binary for node + miner (`PATH` or **NOCKCHAIN_BIN**).
+    /// `nockchain` node binary (`PATH` or **NOCKCHAIN_BIN**).
     #[arg(long, env = "NOCKCHAIN_BIN", default_value = "nockchain")]
     nockchain_bin: PathBuf,
+
+    /// Standalone CPU miner for the node's private gRPC service.
+    #[arg(long, env = "NOCKCHAIN_MINER_BIN", default_value = "zk-pow-mine")]
+    miner_bin: PathBuf,
+
+    /// Wallet used to restore native wallet homes from the prefunded snapshot.
+    #[arg(long, env = "NOCKCHAIN_WALLET_BIN", default_value = "nockchain-wallet")]
+    wallet_bin: PathBuf,
 }
 
 #[derive(Parser, Clone)]
@@ -50,17 +59,13 @@ struct ListenArgs {
     #[arg(long, env = "NOCKVILLE_PRIVATE_GRPC_PORT", default_value_t = 5555)]
     grpc_private_port: u16,
 
-    /// Libp2p `--bind` for the node (`--miner-peer` defaults to this if unset).
+    /// Libp2p bind address for the node.
     #[arg(
         long,
         env = "NOCKVILLE_NODE_BIND",
         default_value = "/ip4/127.0.0.1/udp/3006/quic-v1"
     )]
     bind: String,
-
-    /// Miner `--peer`; defaults to the same multiaddr as `--bind`.
-    #[arg(long, env = "NOCKVILLE_MINER_PEER")]
-    miner_peer: Option<String>,
 
     /// Envoy listens here for gRPC-Web (ignored with `--no-grpc-web`).
     #[arg(
@@ -74,16 +79,12 @@ struct ListenArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let miner_peer = cli
-        .listen
-        .miner_peer
-        .clone()
-        .unwrap_or_else(|| cli.listen.bind.clone());
     let listen = ListenConfig {
         grpc_public: cli.listen.grpc_public,
         grpc_private_port: cli.listen.grpc_private_port,
         bind: cli.listen.bind,
-        miner_peer,
+        miner_bin: cli.miner_bin,
+        wallet_bin: cli.wallet_bin,
         nockchain_bin: cli.nockchain_bin,
     };
     let grpc_web = (!cli.no_grpc_web).then_some(grpc_web::GrpcWebConfig {

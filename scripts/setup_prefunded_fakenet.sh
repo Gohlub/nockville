@@ -5,6 +5,7 @@ set -euo pipefail
 
 NOCKVILLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE_ROOT="${BOOTSTRAP_STATE_DIR:-"$NOCKVILLE_ROOT/.nockville"}"
+[[ "$STATE_ROOT" = /* ]] || STATE_ROOT="$PWD/$STATE_ROOT"
 RUNTIME_DIR="$STATE_ROOT/runtime"
 NODE_DIR="$RUNTIME_DIR/node"
 MINER_DIR="$RUNTIME_DIR/miner"
@@ -14,6 +15,7 @@ LOG_DIR="$STATE_ROOT/logs"
 TX_WORK_DIR="$STATE_ROOT/tx-work"
 
 NOCKCHAIN_BIN="${NOCKCHAIN_BIN:-nockchain}"
+NOCKCHAIN_MINER_BIN="${NOCKCHAIN_MINER_BIN:-zk-pow-mine}"
 NOCKCHAIN_WALLET_BIN="${NOCKCHAIN_WALLET_BIN:-nockchain-wallet}"
 
 WALLET_COUNT="${NOCKVILLE_WALLET_COUNT:-10}"
@@ -25,7 +27,6 @@ NICKS_PER_WALLET=$((NOCK_PER_WALLET * NICKS_PER_NOCK))
 PUBLIC_GRPC_ADDR="${NOCKVILLE_PUBLIC_GRPC_ADDR:-127.0.0.1:5556}"
 PRIVATE_GRPC_PORT="${NOCKVILLE_PRIVATE_GRPC_PORT:-5555}"
 NODE_BIND="${NOCKVILLE_NODE_BIND:-/ip4/127.0.0.1/udp/3006/quic-v1}"
-MINER_PEER="${NOCKVILLE_MINER_PEER:-/ip4/127.0.0.1/udp/3006/quic-v1}"
 TARGET_HEIGHT="${NOCKVILLE_TARGET_HEIGHT:-10}"
 CONFIRMATION_BLOCKS="${NOCKVILLE_CONFIRMATION_BLOCKS:-3}"
 HEIGHT_POLL_SECONDS="${NOCKVILLE_HEIGHT_POLL_SECONDS:-5}"
@@ -59,7 +60,7 @@ cleanup() {
     kill -INT "${miner_pid}" 2>/dev/null || true
   fi
   if [[ -n "${node_pid}" ]] && kill -0 "${node_pid}" 2>/dev/null; then
-    kill -INT "${node_pid}" 2>/dev/null || true
+    kill -TERM "${node_pid}" 2>/dev/null || true
   fi
   wait_pid_or_kill "${miner_pid}" "miner"
   wait_pid_or_kill "${node_pid}" "node"
@@ -69,9 +70,7 @@ trap cleanup EXIT
 require_bin() {
   if ! command -v "$1" >/dev/null 2>&1; then
     echo "Missing required binary: $1" >&2
-    echo "Nockville does not install dependencies. From the nockchain repo run:" >&2
-    echo "  make install-nockchain && make install-nockchain-wallet" >&2
-    echo "Then export PATH=\"\$HOME/.cargo/bin:\$PATH\" or set NOCKCHAIN_BIN / NOCKCHAIN_WALLET_BIN." >&2
+    echo "Run $NOCKVILLE_ROOT/scripts/install_nockchain_release.sh and add ~/.nockville/bin to PATH." >&2
     echo "See $NOCKVILLE_ROOT/scripts/README.md (bootstrap) and $NOCKVILLE_ROOT/README.md (CLI)." >&2
     exit 1
   fi
@@ -183,7 +182,7 @@ parse_show_balance_note_and_nick_totals() {
   local plain="$1"
   local notes nicks
   notes="$(printf '%s' "$plain" | perl -ne 'print int($1) if /\bNumber\s+of\s+Notes:\s*(?:[^\d]*)(\d+)/')"
-  nicks="$(printf '%s' "$plain" | perl -ne 'print int($1) if /\bBalance:\s*(?:[^\d]*)(\d+)\s+nicks\b/')"
+  nicks="$(printf '%s' "$plain" | perl -ne 'print $1 if /\bBalance \(raw\):\s*(\d+)\s+nicks\b/')"
   printf '%s\t%s' "${notes:-0}" "${nicks:-0}"
 }
 
@@ -305,7 +304,8 @@ assert_treasury_file_matches_active_master() {
 
 wait_for_grpc() {
   echo "Waiting for wallet private gRPC (127.0.0.1:$PRIVATE_GRPC_PORT)…"
-  for _ in {1..120}; do
+  for _ in {1..900}; do
+    kill -0 "$node_pid" 2>/dev/null || { echo "Node exited. See $LOG_DIR/node.log" >&2; exit 1; }
     if (echo >"/dev/tcp/127.0.0.1/$PRIVATE_GRPC_PORT") >/dev/null 2>&1; then
       echo "gRPC is reachable."
       return 0
@@ -321,6 +321,10 @@ wait_until_height() {
   local target="$2"
   local height="0"
   while true; do
+    if ! kill -0 "$node_pid" 2>/dev/null || ! kill -0 "$miner_pid" 2>/dev/null; then
+      echo "Node or miner exited. See $LOG_DIR." >&2
+      exit 1
+    fi
     printf >&2 '[nockville] querying chain height '
     height="$(current_height "$home")"
     height="${height:-0}"
@@ -378,10 +382,11 @@ start_node() {
   mkdir -p "$NODE_DIR" "$LOG_DIR"
   (
     cd "$NODE_DIR"
-    "$NOCKCHAIN_BIN" \
+    exec "$NOCKCHAIN_BIN" \
       --new \
       --fakenet \
-      --save-interval 5000 \
+      --allow-unauthenticated-private-grpc \
+      --no-default-peers \
       --bind-public-grpc-addr "$PUBLIC_GRPC_ADDR" \
       --bind-private-grpc-port "$PRIVATE_GRPC_PORT" \
       --bind "$NODE_BIND" \
@@ -395,14 +400,10 @@ start_miner() {
   mkdir -p "$MINER_DIR" "$LOG_DIR"
   (
     cd "$MINER_DIR"
-    "$NOCKCHAIN_BIN" \
-      --new \
-      --no-save \
-      --mine \
-      --fakenet \
+    exec "$NOCKCHAIN_MINER_BIN" \
+      --node-addr "http://127.0.0.1:$PRIVATE_GRPC_PORT" \
       --mining-pkh "$mining_pkh" \
-      --peer "$MINER_PEER" \
-      --no-default-peers \
+      --num-threads 1 \
       > "$LOG_DIR/miner.log" 2>&1
   ) &
   miner_pid="$!"
@@ -410,6 +411,7 @@ start_miner() {
 
 main() {
   require_bin "$NOCKCHAIN_BIN"
+  require_bin "$NOCKCHAIN_MINER_BIN"
   require_bin "$NOCKCHAIN_WALLET_BIN"
   require_wallet_fakenet_support
 
@@ -459,7 +461,7 @@ main() {
   for i in $(seq 1 "$WALLET_COUNT"); do
     local address
     address="$(<"$WALLETS_DIR/wallet-$i.address")"
-    recipient_args+=(--recipient "{\"kind\":\"p2pkh\",\"address\":\"$address\",\"amount\":$NICKS_PER_WALLET}")
+    recipient_args+=(--to "$address" --amount "$NOCK_PER_WALLET")
   done
 
   wallet_cmd "$treasury_home" \
@@ -475,9 +477,14 @@ main() {
     exit 1
   fi
 
+  # The wallet waits for the public submission driver's acknowledgement on exit.
+  local submit_addr="$PUBLIC_GRPC_ADDR"
+  case "$submit_addr" in
+    0.0.0.0:*) submit_addr="127.0.0.1:${submit_addr##*:}" ;;
+    "[::]:"*) submit_addr="[::1]:${submit_addr##*:}" ;;
+  esac
   wallet_cmd "$treasury_home" \
-    --client private \
-    --private-grpc-server-port "$PRIVATE_GRPC_PORT" \
+    --client public --public-grpc-server-addr "$submit_addr" \
     send-tx "$tx_path"
   popd >/dev/null
 
@@ -509,25 +516,38 @@ main() {
     done
   } >"$secrets_manifest"
 
-  echo "Stopping node and miner so checkpoint files are flushed..."
+  echo "Stopping node and miner before exporting portable states..."
+  kill -TERM "$miner_pid" 2>/dev/null || true
+  wait_pid_or_kill "$miner_pid" "miner"
+  miner_pid=""
+  local final_height
+  final_height="$(current_height "$treasury_home")"
+  if [[ -z "$final_height" ]] || (( final_height < post_tx_height + CONFIRMATION_BLOCKS )); then
+    echo "Could not verify the final chain height before export." >&2
+    exit 1
+  fi
   cleanup
   trap - EXIT
 
-  local checkpoint_dir="$NODE_DIR/.data.nockchain/checkpoints"
-  if [[ ! -d "$checkpoint_dir" ]]; then
-    echo "Expected checkpoint directory not found: $checkpoint_dir" >&2
-    exit 1
-  fi
+  local snapshot_stage="$STATE_ROOT/snapshot.new"
+  mkdir -p "$snapshot_stage/wallets"
+  (
+    cd "$NODE_DIR"
+    "$NOCKCHAIN_BIN" --fakenet --allow-unauthenticated-private-grpc \
+      --export-state-jam "$snapshot_stage/state.jam" > "$LOG_DIR/export.log" 2>&1
+  )
+  for wallet_file in "$WALLETS_DIR"/*; do
+    if [[ -d "$wallet_file" ]]; then
+      local dest="$snapshot_stage/wallets/$(basename "$wallet_file")"
+      mkdir -p "$dest"
+      wallet_cmd "$wallet_file" --export-state-jam "$dest/state.jam" list-master-addresses >/dev/null
+    else
+      cp "$wallet_file" "$snapshot_stage/wallets/"
+    fi
+  done
 
-  rm -rf "$SNAPSHOT_DIR"
-  mkdir -p "$SNAPSHOT_DIR"
-  cp -R "$checkpoint_dir" "$SNAPSHOT_DIR/checkpoints"
-  cp -R "$WALLETS_DIR" "$SNAPSHOT_DIR/wallets"
-
-  local final_height=$((post_tx_height + CONFIRMATION_BLOCKS))
-
-  cat > "$SNAPSHOT_DIR/manifest.toml" <<EOF
-version = 1
+  cat > "$snapshot_stage/manifest.toml" <<EOF
+version = 2
 height_at_snapshot = $final_height
 mining_target_height = $TARGET_HEIGHT
 fund_nock_per_wallet = $NOCK_PER_WALLET
@@ -544,7 +564,7 @@ phase = "fan-out"
 detail = "Treasury broadcasts one multi-output tx funding wallet-1..wallet-$WALLET_COUNT with $NOCK_PER_WALLET NOCK ($NICKS_PER_WALLET nicks) each after send-tx, then mined through $CONFIRMATION_BLOCKS confirmations (snapshot finalized at height $final_height)."
 EOF
 
-  cat > "$SNAPSHOT_DIR/README.md" <<EOF
+  cat > "$snapshot_stage/README.md" <<EOF
 # Nockville Prefunded Fakenet Snapshot
 
 - Wallet count: $WALLET_COUNT
@@ -553,7 +573,7 @@ EOF
 - Treasury address: $treasury_address
 - Public/private gRPC: $PUBLIC_GRPC_ADDR
 - Node bind: $NODE_BIND
-- Frozen manifest: **`manifest.toml`** — chain height after confirmations, payout amounts (metadata for tooling / humans)
+- Frozen manifest: **\`manifest.toml\`** — chain height after confirmations, payout amounts (metadata for tooling / humans)
 
 Nock wallet material (**addresses**, **seed phrases**, **\`*.master-zprv.txt\`**) lives under **\`wallets/\`**; \`seedphrases.tsv\` lists id / address / seedphrase.
 
@@ -563,6 +583,7 @@ Run the fakenet from \`<nockville>\` with the \`nockville\` CLI; snapshot consum
 
 EOF
 
+  mv "$snapshot_stage" "$SNAPSHOT_DIR"
   echo "Snapshot ready at $SNAPSHOT_DIR"
   echo "Seed phrases: $SNAPSHOT_DIR/wallets/seedphrases.tsv"
   echo "Master zprv (Nockchain): $SNAPSHOT_DIR/wallets/*.master-zprv.txt"

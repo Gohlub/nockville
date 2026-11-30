@@ -6,8 +6,14 @@ Run a **small local Nockchain fakenet** with a bundled prefund, along with gRPC-
 
 ## Get started
 
-1. **Dependencies** — **`nockchain`** on your machine, **Envoy** (e.g. `brew install envoy`).  
-   **One-time:** run **`./scripts/install_nockchain_release.sh`** to fetch **nockchain** from [releases](https://github.com/nockchain/nockchain/releases). Then put **`~/.nockville/bin`** on **`PATH`** or set **`NOCKCHAIN_BIN`**. Re-run when you upgrade or change machines. More: **`scripts/README.md`**.
+1. **Install the runtime.** Install Git, rustup, Make, Clang/LLVM, CMake, protoc and Envoy. On Linux, include the LLVM and libclang development packages. From the repo root, build the pinned Nockchain node, CPU miner and wallet, then put them first on your path.
+
+   ```bash
+   ./scripts/install_nockchain_release.sh
+   export PATH="$HOME/.nockville/bin:$PATH"
+   ```
+
+   The installer builds Nockchain **0.1.17** from commit [ed1edfcc](https://github.com/nockchain/nockchain/commit/ed1edfcc988d1a6846e4dfdb10eff0fd05295ff4). The first build also compiles the Hoon kernels. On its first launch, the node prepares a verifier cache before it opens the gRPC ports. This can take several minutes.
 
 2. **Build the CLI** — from **`nockville/`**:
    ```bash
@@ -33,13 +39,15 @@ Run a **small local Nockchain fakenet** with a bundled prefund, along with gRPC-
 
 ## New snapshot / bootstrap
 
-See **`[scripts/README.md](scripts/README.md)`** to mine and export a new snapshot, and **`[bundled_snapshot/README.md](bundled_snapshot/README.md)`** to refresh the bundled tree.
+See [the bootstrap guide](scripts/README.md) to mine and export a new snapshot, and [the snapshot guide](bundled_snapshot/README.md) to refresh the bundled tree.
 
 ---
 
 ## Tweaking ports (optional)
 
-Defaults match upstream fakenet dev ports. **`nockville --help`** lists flags and **`NOCKVILLE_*`** env mirrors (public gRPC, private wallet port, libp2p bind, gRPC-Web listen, **`NOCKCHAIN_BIN`**, **`ENVOY_BIN`**). **`--no-grpc-web`** skips Envoy if you only care about native gRPC.
+Defaults match upstream fakenet dev ports. **`nockville --help`** lists flags and **`NOCKVILLE_*`** env mirrors (public gRPC, private wallet port, libp2p bind, gRPC-Web listen, **`NOCKCHAIN_BIN`**, **`NOCKCHAIN_MINER_BIN`**, **`NOCKCHAIN_WALLET_BIN`**, **`ENVOY_BIN`**). **`--no-grpc-web`** skips Envoy if you only care about native gRPC.
+
+The standalone miner connects to the node’s private gRPC port on loopback. For an existing launch command, remove `--miner-peer` or `NOCKVILLE_MINER_PEER` and select the port with `--grpc-private-port`. This local fakenet allows unauthenticated loopback clients by default. Set `NOCKCHAIN_PRIVATE_GRPC_AUTH_TOKEN` to a shared token of at least 32 characters to require authentication from the miner and native wallet.
 
 ---
 
